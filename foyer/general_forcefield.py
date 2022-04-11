@@ -18,6 +18,11 @@ from foyer.exceptions import FoyerError
 from foyer.utils.external import get_ref
 from foyer.utils.io import import_
 
+from gmso import Topology
+from copy import copy
+from foyer.topology_graph import TopologyGraph
+from itertools import cycle
+
 
 # Copy from original forcefield.py
 def preprocess_forcefield_files(forcefield_files=None, backend="gmso"):
@@ -256,13 +261,10 @@ class Forcefield(object):
         """
         if isinstance(top, mb.Compound):
             top = from_mbuild(top)
-        # TO DO in another PR
+
         if use_residue_map:
-            # Detect duplicates subtopology/residues
-            # (do matching by name, assert same number
-            # of atoms)
-            # Not implemented yet
-            typemap = find_atomtypes(top, forcefield=self)
+            residue_map = create_residue_map(top, self)
+            typemap = _unwrap_residue_map(top, residue_map)
         else:
             typemap = find_atomtypes(top, forcefield=self)
 
@@ -558,5 +560,54 @@ class Forcefield(object):
                 f.write("{}\n".format(bibtex_text))
 
 
+def _topology_from_residue(residue, parent_top):
+    "Create a gmso.Topology from a residue name within parent_top"
+    top = gmso.Topology()
+    residue_sites_list = []
+    orig_to_copy = dict() # Clone atoms to avoid tracking
+    for site in parent_top.iter_sites('residue_name', residue): #iterate through sites in unique residue
+        if site.residue_number == 0:
+            new_site = copy(site)
+            orig_to_copy[site] = new_site
+            top.add_site(new_site)
+            residue_sites_list.append(site)
+
+    for bond in parent_top.bonds:
+        member0 = bond.connection_members[0]
+        member1 = bond.connection_members[1]
+        if (member0 in residue_sites_list and
+            member1 in residue_sites_list):
+            new_bond = gmso.Bond(connection_members=[orig_to_copy[member0], orig_to_copy[member1]])
+            top.add_connection(new_bond)
+    return top
+
+def create_residue_map(top, ff):
+    "Create a residue map for the residues within the top"
+    residue_map = {}
+    residues = top.get_residues()
+    for resid, residue in enumerate(residues):
+        if residue not in residue_map.keys():
+            res_top = _topology_from_residue(residue, top)
+            assert len(res_top.sites) == 12
+            typemap = find_atomtypes(res_top, forcefield=ff)
+            residue_map[residue] = typemap
+    return residue_map
+
+def _unwrap_residue_map(top, residue_map):
+    """Take a residue map, and expand it to fill types for all sites
+    in the top that match the keys in the residue_map."""
+    if isinstance(top, Topology):
+        topology_graph = TopologyGraph.from_gmso_topology(top)
+
+    master_typemap = {
+        site_index: {"whitelist": set(), "blacklist": set(), "atomtype": None}
+        for site_index in topology_graph.atoms(data=False)
+    }
+    for residue_name, typed_map in residue_map.items():
+        for site, site_num_in_res in zip(top.iter_sites("residue_name", residue_name),
+                                      cycle(typed_map.keys())):
+            master_typemap[top.get_index(site)]["atomtype"] = typed_map[site_num_in_res]["atomtype"]
+
+    return master_typemap
 # TO DO
 # gmso.Topology.write_foyer = write_foyer
